@@ -59,34 +59,40 @@ const client = createThirdwebClient({
 });
 
 // Polygon Amoy Network Configuration (Official Testnet)
+// IMPORTANT: Wallets (MetaMask) and the browser will directly contact the RPC URL you provide
+// when switching/adding chains. The target RPC must support CORS (Access-Control-Allow-Origin)
+// or wallet/network RPC calls will fail with the CORS error you saw.
+// Use a single, CORS-enabled RPC URL (e.g. from Alchemy/Infura/PublicNode) and set it in
+// `NEXT_PUBLIC_POLYGON_RPC_URL` in your `.env.local`.
+const DEFAULT_POLYGON_RPC = typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_POLYGON_RPC_URL
+  ? process.env.NEXT_PUBLIC_POLYGON_RPC_URL
+  : 'https://rpc-amoy.polygon.technology/'
+
 const polygonAmoy = {
   id: 80002,
-  name: "Polygon Amoy",
-  currency: "POL",
+  name: 'Polygon Amoy',
+  currency: 'POL',
   chain: {
     id: 80002,
-    name: "Polygon Amoy Testnet",
+    name: 'Polygon Amoy Testnet',
     nativeCurrency: {
-      name: "POL",
-      symbol: "POL", 
-      decimals: 18
+      name: 'POL',
+      symbol: 'POL',
+      decimals: 18,
     },
-    rpc: [
-      "https://rpc-amoy.polygon.technology/",
-      "https://polygon-amoy-bor-rpc.publicnode.com",
-      "https://polygon-amoy.drpc.org"
+    // Use a single RPC URL as an array — wallets expect `rpcUrls`/`rpc` to be an array of strings.
+    rpc: [DEFAULT_POLYGON_RPC],
+    blockExplorers: [
+      {
+        name: 'Amoy PolygonScan',
+        url: 'https://amoy.polygonscan.com',
+      },
     ],
-    blockExplorers: {
-      default: {
-        name: "Amoy PolygonScan",
-        url: "https://amoy.polygonscan.com"
-      }
-    },
     testnet: true,
-    faucets: ["https://faucet.polygon.technology/"]
+    faucets: ['https://faucet.polygon.technology/'],
   },
-  explorerUrl: "https://amoy.polygonscan.com"
-};
+  explorerUrl: 'https://amoy.polygonscan.com',
+}
 
 // Sample AI Agents with x402 Integration
 const sampleAgents: X402AgentConfig[] = [
@@ -127,7 +133,7 @@ const X402PaymentApp = () => {
   const [selectedAgent, setSelectedAgent] = useState<X402AgentConfig | null>(null);
   const [merchantInfo, setMerchantInfo] = useState<MerchantInfo>({
     name: 'x402 Agent Payment Gateway',
-    address: '0x2fF9c787761Ff79a30574b51f1C83d21510Fbc0e',
+    address: '0x83A3c9f60C22F0abe1FAF16cBB2dD56e82e0E202',
     orderId: '',
     amount: '',
     currency: 'POL',
@@ -303,7 +309,7 @@ const X402PaymentApp = () => {
       const ndef = new (window as any).NDEFReader();
       await ndef.scan();
       
-      ndef.addEventListener("reading", async (event) => {
+      ndef.addEventListener("reading", async (event: any) => {
         for (const record of event.message.records) {
           if (record.recordType === "url") {
             const decoder = new TextDecoder();
@@ -471,11 +477,10 @@ const X402PaymentApp = () => {
       // Step 3: Execute blockchain transaction on Polygon Amoy
       const amountInWei = BigInt(Math.floor(parseFloat(merchantInfo.amount) * 1e18));
       
+      // Only pass minimal prepared transaction fields to avoid chain/blockExplorers shape mismatch
       const transactionData = {
         to: merchantInfo.address,
-        value: amountInWei,
-        chain: polygonAmoy.chain,
-        client: client
+        value: amountInWei.toString()
       };
 
       console.log('Executing x402 transaction on Polygon Amoy:', {
@@ -486,10 +491,79 @@ const X402PaymentApp = () => {
         x402PaymentId: x402Resp.paymentId
       });
 
-      const result = await sendTransaction({
-        transaction: transactionData,
-        account: activeAccount
-      });
+      // thirdweb's sendTransaction expects a PreparedTransaction-like object that includes
+      // chain and client; provide those fields and cast to any to satisfy TypeScript.
+      // Convert value to hex string (provider/MetaMask expects hex-prefixed values for `value`)
+      const valueHex = '0x' + BigInt(transactionData.value).toString(16);
+
+      const preparedTransaction: any = {
+        to: transactionData.to,
+        value: valueHex,
+        chain: polygonAmoy.chain,
+        client,
+      };
+
+      // Provider preflight: check chain and try estimateGas via provider to catch RPC/node issues early
+      const provider = (typeof window !== 'undefined' && (window as any).ethereum) ? (window as any).ethereum : null;
+      try {
+        if (provider && activeAccount?.address) {
+          try {
+            const chainId = await provider.request({ method: 'eth_chainId' });
+            console.log('Provider chainId:', chainId);
+          } catch (e) {
+            console.warn('Could not read provider chainId:', e);
+          }
+
+          const txForEstimate: any = {
+            from: activeAccount.address,
+            to: transactionData.to,
+            value: valueHex,
+          };
+
+          try {
+            const estimated = await provider.request({ method: 'eth_estimateGas', params: [txForEstimate] });
+            console.log('Estimated gas (hex):', estimated);
+            // attach gas if available
+            preparedTransaction.gas = estimated;
+            txForEstimate.gas = estimated;
+          } catch (e) {
+            console.warn('Gas estimation failed (continuing):', e);
+          }
+        }
+      } catch (e) {
+        console.warn('Provider preflight check failed:', e);
+      }
+
+      let result: any = null;
+      try {
+        result = await sendTransaction({
+          transaction: preparedTransaction,
+          account: activeAccount,
+        });
+      } catch (sendErr) {
+        console.warn('sendTransaction failed, attempting direct provider send as fallback', sendErr);
+
+        // Fallback: try sending via window.ethereum directly to get provider-level error details
+        if (provider && activeAccount?.address) {
+          try {
+            const txForProvider: any = {
+              from: activeAccount.address,
+              to: transactionData.to,
+              value: valueHex,
+            };
+            if (preparedTransaction.gas) txForProvider.gas = preparedTransaction.gas;
+
+            const sendResult = await provider.request({ method: 'eth_sendTransaction', params: [txForProvider] });
+            console.log('eth_sendTransaction result:', sendResult);
+            result = { transactionHash: sendResult };
+          } catch (providerErr) {
+            // rethrow provider error so outer catch can handle
+            throw providerErr;
+          }
+        } else {
+          throw sendErr;
+        }
+      }
 
       console.log('x402 transaction completed:', result);
       
@@ -506,8 +580,17 @@ const X402PaymentApp = () => {
       setIsProcessing(false);
 
     } catch (error: any) {
-      console.error('x402 payment failed:', error);
-      setError(error.message || 'x402 transaction failed. Please try again.');
+      // Improve error logging so we can see RPC/provider details in the console
+      try {
+        const full = typeof error === 'object' ? JSON.stringify(error, Object.getOwnPropertyNames(error), 2) : String(error);
+        console.error('x402 payment failed (detailed):', full);
+      } catch (e) {
+        console.error('x402 payment failed (unable to stringify):', error);
+      }
+
+      // If the error contains an RPC message, surface it to the UI when possible
+      const userMessage = error?.data?.message || error?.message || 'x402 transaction failed. Please try again.';
+      setError(userMessage);
       setIsProcessing(false);
       setCurrentStep('payment');
     }
@@ -599,7 +682,7 @@ const X402PaymentApp = () => {
                   titleIcon: "",
                   showThirdwebBranding: false,
                 }}
-                chains={[polygonAmoy.chain]}
+                chains={[polygonAmoy.chain as any]}
                 switchButton={{
                   label: "Switch to Polygon Amoy",
                   style: {
@@ -608,7 +691,7 @@ const X402PaymentApp = () => {
                 }}
                 onConnect={async (wallet) => {
                   try {
-                    await wallet.switchChain(polygonAmoy.chain);
+                    await wallet.switchChain(polygonAmoy.chain as any);
                   } catch (error) {
                     console.error('Failed to switch to Polygon Amoy:', error);
                     setError('Failed to switch network. Please try manually.');
